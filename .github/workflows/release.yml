@@ -28,11 +28,12 @@
 # update check follows /releases/latest, which never includes pre-releases,
 # so test builds never reach players.
 #
-# Each job uploads its files straight to the release, NOT through workflow
-# artifacts: every bundle carries the ~490 MB encrypted asset pack, and a
-# whole run's worth of artifacts (~2.5 GB) overflows the Actions storage
-# quota. Release files don't count against that quota. Pushes to main and
-# manual runs build and smoke-test only; they upload nothing.
+# On tags, each job uploads its files straight to the release, NOT through
+# workflow artifacts (that was a private-repo storage-quota constraint;
+# release files don't count against it). On non-tag runs (main pushes,
+# dispatches) bundles are uploaded as workflow artifacts instead, so test
+# builds stay downloadable. This repo is public, so artifact storage is
+# not billed the way the private repo's was.
 #
 # Local test with act (in WSL Ubuntu, Docker required): the game checkout
 # needs the PAT, which act cannot easily provide for a private repo — test
@@ -211,6 +212,17 @@ jobs:
             game/dist/app-image/${{ steps.app.outputs.zip-name }}
             game/dist/setup/${{ steps.setup.outputs.asset-name }}
           fail_on_unmatched_files: true
+      # Non-tag runs attach nothing; keep the bundles downloadable as
+      # artifacts instead (public repo: no storage-quota pressure).
+      - name: Upload Windows bundle artifacts (non-tag runs)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') && env.ACT != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NFMR-${{ steps.app.outputs.version }}-windows
+          path: |
+            game/dist/app-image/${{ steps.app.outputs.zip-name }}
+            game/dist/setup/${{ steps.setup.outputs.asset-name }}
+          if-no-files-found: error
 
   build-macos:
     name: macOS arm64
@@ -238,6 +250,17 @@ jobs:
           files: |
             game/dist/${{ steps.native.outputs.asset-name }}
           fail_on_unmatched_files: true
+      # Non-tag runs attach nothing, so keep the macOS zip downloadable as an
+      # artifact: it's the one bundle that can't be built on Windows/Linux,
+      # and macOS runners sometimes fail to be acquired at all (capacity).
+      # Upload it manually to a release with: gh release upload <tag> <zip>
+      - name: Upload macOS bundle artifact (non-tag runs)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') && env.ACT != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.native.outputs.asset-name }}
+          path: game/dist/${{ steps.native.outputs.asset-name }}
+          if-no-files-found: error
 
   # Pure-Java edition for platforms without a native build (e.g. macOS, other
   # architectures): ProGuard-obfuscated fat jar + the same encrypted asset
@@ -403,3 +426,14 @@ jobs:
             game/dist/${{ steps.stage.outputs.asset-name }}
             game/dist/${{ steps.linux.outputs.asset-name }}
           fail_on_unmatched_files: true
+      # Non-tag runs attach nothing; keep the bundles downloadable as
+      # artifacts instead (public repo: no storage-quota pressure).
+      - name: Upload Java + Linux bundle artifacts (non-tag runs)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') && env.ACT != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NFMR-${{ steps.stage.outputs.version }}-java-linux
+          path: |
+            game/dist/${{ steps.stage.outputs.asset-name }}
+            game/dist/${{ steps.linux.outputs.asset-name }}
+          if-no-files-found: error
