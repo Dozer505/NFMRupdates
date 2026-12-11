@@ -63,3 +63,23 @@ cd ~/nfmrupdates-test
 ~/bin/act push -j build-java -P ubuntu-latest=ghcr.io/catthehacker/ubuntu:act-latest
 ~/bin/act push -j build-windows -n   # dry-run only; act can't run non-Linux runners
 ```
+
+### NativeBass on Apple Silicon
+
+The game repo's `lib/dlls/mac/libNativeBass.jnilib` (2012) contains only
+ppc/i386/x86_64 slices, so BASS audio cannot load in arm64 builds. The
+BASS core and plugin libraries in the game repo have been updated to
+current universal (x86_64 + arm64) builds from un4seen; the remaining
+piece is the JNI wrapper, rebuilt from upstream NativeBass 1.1.1 (matching
+the game jar's version):
+
+1. Actions → *Build NativeBass macOS library* → Run workflow (or run
+   `tools/build-nativebass-mac.sh` on any Mac).
+2. Download the `libNativeBass-universal` artifact.
+3. Replace `lib/dlls/mac/libNativeBass.jnilib` in the **game repo** and
+   commit it there.
+
+Still x86_64-only (no current macOS builds exist upstream): the
+`bass_aac/ac3/alac/fx/mpc/spx` plugins and `libjinput-osx.jnilib`
+(gamepads). On Apple Silicon those fail to load gracefully (formats
+unavailable, no gamepads); everything else audio-related works natively.

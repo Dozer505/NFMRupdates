@@ -1,0 +1,64 @@
+#!/bin/bash
+# Builds a universal (x86_64 + arm64) libNativeBass.jnilib for macOS from the
+# upstream NativeBass 1.1.1 sources — the version matching the game jar's
+# NATIVEBASS_JAR_VERSION (0x10101). The copy shipped in the game repo since
+# 2012 is ppc/i386/x86_64 only, so it cannot load on Apple Silicon.
+#
+# Run on macOS (locally, or via the "Build NativeBass macOS library" workflow):
+#   tools/build-nativebass-mac.sh [output.jnilib]
+# Needs: Xcode CLT (clang++), curl, unzip, git, and a JDK (for jni.h) —
+# JAVA_HOME or /usr/libexec/java_home. Downloads bass24-osx.zip (libbass +
+# headers) and clones jerome-jouvie/NativeBass@1.1.1. BASS is binary-compatible
+# across 2.4.x, so linking the current libbass.dylib is fine.
+#
+# Afterwards: replace game/lib/dlls/mac/libNativeBass.jnilib with the output
+# and commit it in the game repo.
+set -euo pipefail
+
+OUT="${1:-libNativeBass.jnilib}"
+NB_VERSION="1.1.1"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+if [ -z "${JAVA_HOME:-}" ]; then
+  JAVA_HOME="$(/usr/libexec/java_home -v 17 2>/dev/null || /usr/libexec/java_home 2>/dev/null || true)"
+fi
+[ -n "${JAVA_HOME:-}" ] && [ -f "$JAVA_HOME/include/jni.h" ] || {
+  echo "::error::JDK not found (set JAVA_HOME or install a JDK 17+)"; exit 1; }
+echo "JAVA_HOME=$JAVA_HOME"
+
+cd "$WORK"
+curl -fsSL -o bass24-osx.zip https://www.un4seen.com/files/bass24-osx.zip
+unzip -o -q bass24-osx.zip -d bass
+git clone --quiet --depth 1 --branch "$NB_VERSION" \
+  https://github.com/jerome-jouvie/NativeBass.git nb
+
+# The 2010-era sources include <JavaVM/jni.h> (the old framework header).
+# Prefer the real framework when present; otherwise shim it to the JDK's jni.h.
+EXTRA_INCLUDES=()
+FRAMEWORK_FLAGS=()
+if [ -d /System/Library/Frameworks/JavaVM.framework/Headers ]; then
+  FRAMEWORK_FLAGS=(-framework JavaVM)
+else
+  mkdir -p shim/JavaVM
+  ln -s "$JAVA_HOME/include/jni.h" shim/JavaVM/jni.h
+  EXTRA_INCLUDES=(-I shim)
+fi
+
+clang++ -arch x86_64 -arch arm64 -dynamiclib -O2 -std=gnu++14 \
+  -I bass/c \
+  -I "$JAVA_HOME/include" -I "$JAVA_HOME/include/darwin" \
+  "${EXTRA_INCLUDES[@]}" \
+  -I nb/src-c-mac \
+  nb/src-c-mac/*.cpp \
+  -L bass -lbass \
+  "${FRAMEWORK_FLAGS[@]}" \
+  -Wl,-install_name,@loader_path/libNativeBass.jnilib \
+  -o libNativeBass.jnilib
+
+echo "Built slices: $(lipo -info libNativeBass.jnilib)"
+lipo -info libNativeBass.jnilib | grep -q arm64 || { echo "::error::arm64 slice missing"; exit 1; }
+lipo -info libNativeBass.jnilib | grep -q x86_64 || { echo "::error::x86_64 slice missing"; exit 1; }
+
+cp libNativeBass.jnilib "$OUT"
+echo "Wrote $OUT ($(stat -f %z "$OUT") bytes). Next: replace lib/dlls/mac/libNativeBass.jnilib in the game repo and commit."

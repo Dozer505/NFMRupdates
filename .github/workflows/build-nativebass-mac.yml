@@ -1,0 +1,38 @@
+# One-off manual build of a universal (x86_64 + arm64) libNativeBass.jnilib
+# for Apple Silicon — the copy in the game repo predates ARM Macs (2012:
+# ppc/i386/x86_64), so BASS audio cannot load in arm64 builds. This builds
+# the JNI wrapper from upstream NativeBass 1.1.1 (matching the game jar's
+# version) against the current universal libbass, and uploads the result as
+# a workflow artifact. Then: replace lib/dlls/mac/libNativeBass.jnilib in
+# the GAME repo with the artifact and commit it there. See README.md.
+name: Build NativeBass macOS library
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build universal libNativeBass.jnilib
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build libNativeBass.jnilib (x86_64 + arm64)
+        shell: bash
+        run: bash tools/build-nativebass-mac.sh "$RUNNER_TEMP/libNativeBass.jnilib"
+      - name: Verify architectures
+        shell: bash
+        run: |
+          file "$RUNNER_TEMP/libNativeBass.jnilib"
+          lipo -info "$RUNNER_TEMP/libNativeBass.jnilib"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libNativeBass-universal
+          path: ${{ runner.temp }}/libNativeBass.jnilib
+          if-no-files-found: error
