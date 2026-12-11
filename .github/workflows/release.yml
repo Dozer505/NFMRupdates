@@ -1,0 +1,405 @@
+# Builds Need For Madness Rewired for every platform and, on a version tag,
+# publishes the bundles (game assets included) to a GitHub Release HERE:
+#   Windows: jpackage app image (bundled Java 25, ZGC) + Inno Setup installer
+#   Linux:   obfuscated jar + bundled Java 25 runtime (jlink), ./NFMR launcher
+#   macOS:   GraalVM 25 Native Image
+#   Java:    obfuscated jar for any system with Java 17+
+#
+# This repo holds no game code — only CI and releases (players download from
+# here, and the game's update check, UpdateCheck.java, looks here for new
+# versions). Every job checks out the private game repo
+# (Dozer505/DozerNFMmod) into game/ with a PAT secret:
+#   NFM_SOURCE_TOKEN — fine-grained PAT with Contents: Read on
+#   Dozer505/DozerNFMmod (falling back to NFMR_UPDATES_TOKEN if that secret
+#   is set instead and its token can also read the game repo).
+# Publishing uses this repo's built-in GITHUB_TOKEN (contents: write jobs).
+#
+# Release procedure:
+#   1. In the GAME repo: (optional) write release-notes/v1.2.3.md, then
+#      git tag v1.2.3 && git push origin v1.2.3
+#   2. In THIS repo: git tag v1.2.3 && git push origin v1.2.3
+# Step 2 clones the game at the same tag and publishes the v1.2.3 release
+# here with NFMR-1.2.3-Setup.exe (Windows installer),
+# NFMR-1.2.3-windows-x64.zip, NFMR-1.2.3-macos-arm64.zip,
+# NFMR-1.2.3-linux-x64.zip and NFMR-1.2.3-java.zip attached.
+# Manual runs (Actions -> Build and release -> Run workflow) take an optional
+# game_ref input (branch/tag/SHA in the game repo; default: same ref name).
+# A tag with a hyphen (v1.0.0-test1) makes a pre-release here instead; the
+# update check follows /releases/latest, which never includes pre-releases,
+# so test builds never reach players.
+#
+# Each job uploads its files straight to the release, NOT through workflow
+# artifacts: every bundle carries the ~490 MB encrypted asset pack, and a
+# whole run's worth of artifacts (~2.5 GB) overflows the Actions storage
+# quota. Release files don't count against that quota. Pushes to main and
+# manual runs build and smoke-test only; they upload nothing.
+#
+# Local test with act (in WSL Ubuntu, Docker required): the game checkout
+# needs the PAT, which act cannot easily provide for a private repo — test
+# from a copy with game/ pre-seeded and the game-checkout step removed (see
+# README.md). Windows/macOS jobs are dry-run only under act (-n).
+
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      game_ref:
+        description: 'Game repo (Dozer505/DozerNFMmod) ref to build: branch, tag or SHA. Empty = this run''s ref name.'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  GAME_REPO: Dozer505/DozerNFMmod
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  # Fails fast with a readable message when neither token secret is set,
+  # instead of a raw git auth error at the game checkout in every job.
+  check-source-token:
+    name: Check game-repo token
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a token that can read the game repo
+        shell: bash
+        env:
+          HAS_TOKEN: ${{ secrets.NFM_SOURCE_TOKEN != '' || secrets.NFMR_UPDATES_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::error::No source token: add secret NFM_SOURCE_TOKEN (PAT with Contents: Read on $GAME_REPO) — see README.md."
+            exit 1
+          fi
+
+  # Tags only: makes the release first, so the build jobs below can all
+  # attach their files to it in parallel without racing to create it.
+  create-release:
+    name: Create GitHub Release
+    needs: [check-source-token]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GAME_REPO }}
+          token: ${{ secrets.NFM_SOURCE_TOKEN || secrets.NFMR_UPDATES_TOKEN }}
+          ref: ${{ inputs.game_ref || github.ref_name }}
+          path: game
+          persist-credentials: false
+      - name: Release notes
+        working-directory: game
+        shell: bash
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          if [ -f "release-notes/${GITHUB_REF_NAME}.md" ]; then
+            cp "release-notes/${GITHUB_REF_NAME}.md" notes.md
+          else
+            {
+              echo "## Need For Madness Rewired $V"
+              echo ""
+              echo "**Windows:** download **NFMR-$V-Setup.exe** and run it. If the game is already installed, this updates it in place and keeps your save data and editor content."
+              echo ""
+              echo "**Linux:** download **NFMR-$V-linux-x64.zip**, unzip it and run **./NFMR** in that folder (Java is included). To update, unzip the new version and move your \`data/cookies.radq\` save and \`data/my*\` folders across."
+              echo ""
+              echo "macOS and other systems: download the zip for your system, unzip it and run the game from that folder (the Java edition needs Java 17 or newer)."
+            } > notes.md
+          fi
+      - uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: game/notes.md
+          # This repo has no game commits to summarize; only test pre-releases get them.
+          generate_release_notes: ${{ contains(github.ref_name, '-') }}
+
+  # No native Linux job: the Native Image build's Linux AWT paths were never
+  # traced (playtest: dead main-menu buttons, then a freeze), so Linux ships
+  # as the obfuscated jar + a bundled Java runtime, built in build-java below.
+
+  # Windows: a jpackage app image (NFMR.exe + trimmed Java 25 runtime + the
+  # ProGuard-obfuscated jar), launched with ZGC and the JIT tuning, inside the
+  # Inno Setup installer. Not GraalVM Native Image: on Windows that only has
+  # the Serial collector, whose full collections froze races for 120-140 ms
+  # every few seconds. See game/installer/build-app-image.ps1.
+  build-windows:
+    name: Windows x64
+    needs: [create-release, check-source-token]
+    # Runs on every push; on a tag only once the release exists.
+    if: ${{ !cancelled() && needs.create-release.result != 'failure' }}
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GAME_REPO }}
+          token: ${{ secrets.NFM_SOURCE_TOKEN || secrets.NFMR_UPDATES_TOKEN }}
+          ref: ${{ inputs.game_ref || github.ref_name }}
+          path: game
+          persist-credentials: false
+      - name: Copy ProGuard config into the game checkout
+        shell: bash
+        run: cp proguard.pro game/proguard.pro
+      - uses: ./.github/actions/obfuscated-jar
+      # HotSpot runtime for the bundle (jpackage/jlink/jdeps from Temurin 25).
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - id: app
+        name: Build the app image (jpackage)
+        working-directory: game
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $v = $env:GITHUB_REF_NAME -replace '^v', '' } else { $v = "dev-$((git rev-parse --short HEAD).Trim())" }
+          ./installer/build-app-image.ps1 -Jar dist/java-stage/NFMR.jar -Version $v -OutDir dist/app-image -Zip
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "zip-name=NFMR-$v-windows-x64.zip" >> $env:GITHUB_OUTPUT
+      # Boots the bundle as a player would (a copy in another folder) and reads
+      # hitches.log's first line: the launcher's JVM options must have taken
+      # effect (ZGC, huge methods compiled), not a default JVM setup.
+      - name: Smoke test (boot, check ZGC and JIT flags)
+        working-directory: game
+        shell: pwsh
+        run: |
+          $t = Join-Path $env:RUNNER_TEMP 'smoke\NFMR'
+          New-Item -ItemType Directory -Force (Split-Path $t) | Out-Null
+          Copy-Item -Recurse dist/app-image/NFMR $t
+          $p = Start-Process -FilePath "$t\NFMR.exe" -WorkingDirectory $t -PassThru
+          $log = "$t\hitches.log"; $end = (Get-Date).AddSeconds(90)
+          while ((Get-Date) -lt $end -and -not $p.HasExited -and -not ((Test-Path $log) -and (Select-String -Path $log -Pattern 'started:' -Quiet))) { Start-Sleep -Milliseconds 500 }
+          Start-Sleep 5
+          $alive = -not $p.HasExited
+          if ($alive) { Stop-Process -Id $p.Id -Force }
+          if (-not (Test-Path $log)) { throw "The game wrote no hitches.log within 90 s (still running: $alive)" }
+          $first = Get-Content $log -TotalCount 1
+          Write-Host $first
+          if (-not $alive) { throw 'The game exited during start-up' }
+          if ($first -notmatch 'collectors \[ZGC') { throw 'Not running on ZGC: the launcher options did not take effect' }
+          if ($first -notmatch 'DontCompileHugeMethods=false') { throw 'DontCompileHugeMethods is not off: the launcher options did not take effect' }
+      - name: Install Inno Setup if missing
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - id: setup
+        name: Build Setup.exe
+        working-directory: game
+        shell: pwsh
+        # Runs the ship-safety checks (no saves, user content, loose assets or
+        # readable Java code; the game jar must be obfuscated): see
+        # installer/build-installer.ps1.
+        run: |
+          $v = "${{ steps.app.outputs.version }}"
+          ./installer/build-installer.ps1 -Bundle dist/app-image/NFMR -Version $v -OutputDir dist/setup
+          "asset-name=NFMR-$v-Setup.exe" >> $env:GITHUB_OUTPUT
+      - name: Attach to the GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v') && env.ACT != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            game/dist/app-image/${{ steps.app.outputs.zip-name }}
+            game/dist/setup/${{ steps.setup.outputs.asset-name }}
+          fail_on_unmatched_files: true
+
+  build-macos:
+    name: macOS arm64
+    needs: [create-release, check-source-token]
+    # Runs on every push; on a tag only once the release exists.
+    if: ${{ !cancelled() && needs.create-release.result != 'failure' }}
+    permissions:
+      contents: write
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GAME_REPO }}
+          token: ${{ secrets.NFM_SOURCE_TOKEN || secrets.NFMR_UPDATES_TOKEN }}
+          ref: ${{ inputs.game_ref || github.ref_name }}
+          path: game
+          persist-credentials: false
+      - id: native
+        uses: ./.github/actions/build-native
+      - name: Attach to the GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v') && env.ACT != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            game/dist/${{ steps.native.outputs.asset-name }}
+          fail_on_unmatched_files: true
+
+  # Pure-Java edition for platforms without a native build (e.g. macOS, other
+  # architectures): ProGuard-obfuscated fat jar + the same encrypted asset
+  # pack. Needs a Java 17+ runtime on the player's machine (see bundle README).
+  build-java:
+    name: Java + Linux x64 (obfuscated)
+    needs: [create-release, check-source-token]
+    # Runs on every push; on a tag only once the release exists.
+    if: ${{ !cancelled() && needs.create-release.result != 'failure' }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install smoke-test dependencies
+        shell: bash
+        run: |
+          APT="apt-get"; [ "$(id -u)" != "0" ] && APT="sudo apt-get"
+          $APT update
+          $APT install -y --no-install-recommends xvfb zip unzip libxi6 libxtst6
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GAME_REPO }}
+          token: ${{ secrets.NFM_SOURCE_TOKEN || secrets.NFMR_UPDATES_TOKEN }}
+          ref: ${{ inputs.game_ref || github.ref_name }}
+          path: game
+          persist-credentials: false
+      - name: Copy ProGuard config into the game checkout
+        shell: bash
+        run: cp proguard.pro game/proguard.pro
+      - uses: ./.github/actions/obfuscated-jar
+      - id: stage
+        name: Stage Java bundle
+        working-directory: game
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then VERSION="${GITHUB_REF_NAME#v}"; else VERSION="dev-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"; fi
+          STAGE="dist/NFMR-${VERSION}-java"
+          mkdir -p "$STAGE/data/mycars" "$STAGE/data/mystages" "$STAGE/data/mytrackparts" \
+                   "$STAGE/data/mysoundtracks" "$STAGE/data/myprefabs" \
+                   "$STAGE/data/music/custom" "$STAGE/data/stages/bots" "$STAGE/lib"
+          cp dist/java-stage/NFMR.jar "$STAGE/NFMR.jar"
+          cp -a lib/dlls "$STAGE/lib/dlls"
+          cp lib/marlin-0.9.4.9-Unsafe-OpenJDK17.jar "$STAGE/lib/"
+          javac -cp target/classes -d dist/packtool tools/PackAssets.java
+          java -cp target/classes:dist/packtool PackAssets data "$STAGE/data/assets.rwp"
+          {
+            echo "Need For Madness Rewired ${VERSION} (Java edition, ProGuard-obfuscated)"
+            echo ""
+            echo "Requires Java 17 or newer."
+            echo "Run from this folder (assets are in data/assets.rwp):"
+            echo "  java -jar NFMR.jar"
+            echo ""
+            echo "Optional, matching the dev launch (faster rendering):"
+            echo "  java --patch-module java.desktop=lib/marlin-0.9.4.9-Unsafe-OpenJDK17.jar -jar NFMR.jar"
+          } > "$STAGE/README.txt"
+          # The game's own version, read by its update check (UpdateCheck).
+          echo "$VERSION" > "$STAGE/version.txt"
+          echo "asset-name=NFMR-${VERSION}-java.zip" >> "$GITHUB_OUTPUT"
+          echo "stage-dir=$STAGE" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      # Linux release: the same obfuscated jar and asset pack, plus a trimmed
+      # Java runtime (jlink) and an ./NFMR launcher, so players need no Java
+      # install. Plain HotSpot (Temurin) with the dev launch's tuning (ZGC,
+      # huge-method compilation, Marlin) runs as smoothly as the VS Code launch.
+      # Same zip name as the old native build, and version.txt for UpdateCheck.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - id: linux
+        name: Stage Linux bundle (bundled Java runtime)
+        working-directory: game
+        shell: bash
+        run: |
+          JSTAGE="${{ steps.stage.outputs.stage-dir }}"
+          STAGE="dist/NFMR-${{ steps.stage.outputs.version }}-linux-x64"
+          cp -a "$JSTAGE" "$STAGE"
+          rm -f "$STAGE/README.txt"
+          # Modules the jar needs, plus ones only reached by reflection or flags:
+          # jdk.unsupported (Marlin's Unsafe), jdk.management (com.sun.management),
+          # jdk.charsets/java.prefs (Swing dialogs), jdk.crypto.ec (https, if separate).
+          MODS=$(jdeps --ignore-missing-deps --print-module-deps --multi-release 25 "$STAGE/NFMR.jar")
+          MODS="$MODS,java.desktop,java.logging,java.management,jdk.management,jdk.unsupported,jdk.charsets,java.prefs,java.xml"
+          java --list-modules | grep -q '^jdk.crypto.ec@' && MODS="$MODS,jdk.crypto.ec"
+          echo "Runtime modules: $MODS"
+          jlink --add-modules "$MODS" --strip-debug --no-header-files --no-man-pages \
+                --compress=zip-6 --output "$STAGE/runtime"
+          cat > "$STAGE/NFMR" <<'EOF'
+          #!/bin/sh
+          # Need For Madness Rewired launcher: runs the game with its bundled Java,
+          # tuned as the developer runs it. Run from anywhere; the game uses this folder.
+          cd "$(dirname "$(readlink -f "$0")")" || exit 1
+          exec ./runtime/bin/java \
+            -XX:+UseZGC \
+            -XX:-DontCompileHugeMethods -XX:MaxNodeLimit=150000 -XX:NodeLimitFudgeFactor=3000 -XX:PerMethodTrapLimit=0 \
+            --patch-module java.desktop=lib/marlin-0.9.4.9-Unsafe-OpenJDK17.jar \
+            -Dnfm.relaunched=true \
+            -jar NFMR.jar "$@"
+          EOF
+          chmod +x "$STAGE/NFMR"
+          {
+            echo "Need For Madness Rewired ${{ steps.stage.outputs.version }} (Linux x64, Java included)"
+            echo ""
+            echo "Run the game with:"
+            echo "  ./NFMR"
+            echo "(or double-click NFMR and choose Run). Needs an X11 or Wayland desktop."
+            echo ""
+            echo "Updating: the game tells you when a new version is out. Unzip the new"
+            echo "version, then copy data/cookies.radq (your save) and your data/my* folders"
+            echo "(editor content) from this folder into the new one."
+          } > "$STAGE/README.txt"
+          echo "asset-name=NFMR-${{ steps.stage.outputs.version }}-linux-x64.zip" >> "$GITHUB_OUTPUT"
+          echo "stage-dir=$STAGE" >> "$GITHUB_OUTPUT"
+      # Smoke tests boot each bundle exactly as shipped, in a throwaway copy so
+      # nothing the game writes on its way (hitches.log, saves) reaches the zips.
+      - name: Smoke test Java bundle (headless boot)
+        working-directory: game
+        shell: bash
+        run: |
+          rm -rf /tmp/smoke-java && cp -a "${{ steps.stage.outputs.stage-dir }}" /tmp/smoke-java
+          set +e
+          (cd /tmp/smoke-java && timeout --signal=TERM 20 xvfb-run -a java -Dnfm.noRelaunch=true -jar NFMR.jar) > smoke-java.log 2>&1
+          code=$?
+          set -e
+          cat smoke-java.log
+          grep -q "UNFM2 Console" smoke-java.log
+          grep -q "Done loading fonts" smoke-java.log
+          ! grep -qE "Fatal error|NoClassDefFoundError|UnsatisfiedLinkError" smoke-java.log
+          [ "$code" = "124" ]
+      - name: Smoke test Linux bundle (headless boot, bundled runtime)
+        working-directory: game
+        shell: bash
+        run: |
+          rm -rf /tmp/smoke-linux && cp -a "${{ steps.linux.outputs.stage-dir }}" /tmp/smoke-linux
+          set +e
+          # From another directory: the launcher must find its own folder.
+          (cd / && timeout --signal=TERM 45 xvfb-run -a /tmp/smoke-linux/NFMR) > smoke-linux.log 2>&1
+          code=$?
+          set -e
+          cat smoke-linux.log
+          grep -q "UNFM2 Console" smoke-linux.log
+          grep -q "Done loading fonts" smoke-linux.log
+          ! grep -qE "Fatal error|NoClassDefFoundError|UnsatisfiedLinkError|ClassNotFoundException|Unrecognized VM option|Error: Could not" smoke-linux.log
+          [ "$code" = "124" ]
+          # The launcher's options took effect (hitches.log's first line).
+          head -1 /tmp/smoke-linux/hitches.log
+          head -1 /tmp/smoke-linux/hitches.log | grep -q "collectors \[ZGC"
+          head -1 /tmp/smoke-linux/hitches.log | grep -q "DontCompileHugeMethods=false"
+      - name: Zip bundles
+        working-directory: game
+        shell: bash
+        run: |
+          cd dist
+          zip -rq "${{ steps.stage.outputs.asset-name }}" "$(basename "${{ steps.stage.outputs.stage-dir }}")"
+          # zip keeps the Unix permissions, so ./NFMR and runtime/bin/java stay executable.
+          zip -rqy "${{ steps.linux.outputs.asset-name }}" "$(basename "${{ steps.linux.outputs.stage-dir }}")"
+      - name: Attach to the GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v') && env.ACT != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            game/dist/${{ steps.stage.outputs.asset-name }}
+            game/dist/${{ steps.linux.outputs.asset-name }}
+          fail_on_unmatched_files: true

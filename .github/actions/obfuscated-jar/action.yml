@@ -1,0 +1,48 @@
+name: Build the obfuscated game jar
+description: >-
+  Compiles the game (mvnw package: target/classes, target/nfm.jar,
+  target/libs) and obfuscates it with ProGuard into game/dist/java-stage/NFMR.jar.
+  Used by the Windows (jpackage) and Java/Linux jobs. Leaves GraalVM 25 as
+  the active JDK (its jmods are what ProGuard reads the JDK API from).
+  The workflow copies this repo's proguard.pro into game/ first; ProGuard
+  resolves -injars/-outjars relative to the config file, i.e. game/.
+
+runs:
+  using: composite
+  steps:
+    - uses: graalvm/setup-graalvm@v1
+      with:
+        version: '25i-latest'
+        distribution: 'graalvm'
+        github-token: ${{ github.token }}
+    - name: Package jar and dependencies
+      working-directory: game
+      shell: bash
+      # bash mvnw, not ./mvnw — see build-native action for rationale.
+      run: bash mvnw -B -ntp -DskipTests package
+    - name: Obfuscate with ProGuard
+      working-directory: game
+      shell: bash
+      run: |
+        # Pinned version; take lib/proguard.jar exactly (the GUI/ant jars
+        # in the same lib/ dir must never be launched here).
+        # Only curl and the JDK's own tools: Windows runners' Git Bash lacks
+        # some Unix tools (unzip), so the zip is unpacked with `jar`.
+        for t in curl java jar; do command -v "$t" >/dev/null || { echo "::error::$t not found"; exit 1; }; done
+        PGDIR="$RUNNER_TEMP/proguard"
+        mkdir -p "$PGDIR"
+        curl -fsSL -o "$PGDIR/proguard.zip" https://github.com/Guardsquare/proguard/releases/download/v7.10.0/proguard-7.10.0.zip
+        (cd "$PGDIR" && jar xf proguard.zip)
+        PG="$PGDIR/proguard-7.10.0/lib/proguard.jar"
+        [ -f "$PG" ] || { echo "::error::ProGuard jar not at $PG"; exit 1; }
+        echo "ProGuard CLI jar: $PG"
+        rm -f dist/java-stage/NFMR.jar
+        java -Djava.awt.headless=true -jar "$PG" \
+          -include proguard.pro \
+          -libraryjars "$JAVA_HOME/jmods/java.base.jmod" \
+          -libraryjars "$JAVA_HOME/jmods/java.desktop.jmod" \
+          -libraryjars "$JAVA_HOME/jmods/java.logging.jmod" \
+          -libraryjars "$JAVA_HOME/jmods/java.management.jmod" \
+          -libraryjars "$JAVA_HOME/jmods/jdk.management.jmod" \
+          -libraryjars "$JAVA_HOME/jmods/java.xml.jmod"
+        test -f dist/java-stage/NFMR.jar

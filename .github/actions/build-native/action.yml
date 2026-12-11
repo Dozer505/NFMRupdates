@@ -1,0 +1,187 @@
+name: Build native image
+description: >-
+  Builds the game (checked out in game/) with GraalVM 25 (innovation) Native
+  Image and stages a distributable bundle (executable + AWT sidecar libraries
+  + encrypted asset pack + lib/dlls/) as a zip in game/dist/, ready to attach
+  to a GitHub Release. All run steps execute inside game/.
+
+outputs:
+  asset-path:
+    description: Path to the staged bundle directory (pre-zip), relative to game/.
+    value: ${{ steps.stage.outputs.asset-path }}
+  asset-name:
+    description: File name of the staged zip archive.
+    value: ${{ steps.stage.outputs.asset-name }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up GraalVM 25i
+      uses: graalvm/setup-graalvm@v1
+      with:
+        # '25i-latest' = latest GraalVM 25 innovation release (JDK 25), per
+        # https://github.com/graalvm/setup-graalvm#options
+        version: '25i-latest'
+        distribution: 'graalvm'
+        github-token: ${{ github.token }}
+
+    - name: Install Linux build dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        # Real runners run as a user with passwordless sudo; act containers run as root.
+        APT="apt-get"
+        [ "$(id -u)" != "0" ] && APT="sudo apt-get"
+        $APT update
+        $APT install -y --no-install-recommends \
+          build-essential zlib1g-dev zip xvfb \
+          libx11-dev libxext-dev libxrender-dev libxtst-dev libxi-dev
+
+    - name: Package jar and dependencies
+      working-directory: game
+      shell: bash
+      # `bash mvnw`, not `./mvnw`: mvnw is committed without the executable bit
+      # (100644 in the git index), so direct execution fails on Linux/macOS
+      # runners with "Permission denied" regardless of checkout settings.
+      run: bash mvnw -B -ntp -DskipTests package
+
+    - name: Build native image
+      if: runner.os != 'Windows'
+      working-directory: game
+      shell: bash
+      run: |
+        # Reachability metadata (reflection/JNI/foreign registrations captured
+        # with the Native Image tracing agent, incl. the java.awt classes that
+        # libawt JNI_OnLoad looks up by name) lives in the game repo at
+        # src/main/resources/META-INF/native-image/ and is picked up from the
+        # classpath automatically. If new reflective/JNI/FFM paths are added,
+        # regenerate by running the JVM build under
+        # -agentlib:native-image-agent=config-output-dir=<dir> and merging
+        # the result into the game repo's metadata (see the workflow header).
+        # --enable-url-protocols: the in-game update check (UpdateCheck) talks to
+        # github.com over https; native images only include protocols asked for.
+        mkdir -p dist/native
+        native-image -o dist/native/NFMR \
+          -H:+ReportExceptionStackTraces \
+          --enable-url-protocols=http,https \
+          -cp "target/classes:target/libs/*" \
+          RunApp
+
+    # Separate pwsh step on Windows: the GraalVM bin dir contains only
+    # native-image.cmd (no extensionless shim), which bare-name lookup from
+    # Git Bash does not resolve ("native-image: command not found", exit 127).
+    # PowerShell resolves .cmd launchers natively.
+    - name: Build native image (Windows)
+      if: runner.os == 'Windows'
+      working-directory: game
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force dist/native | Out-Null
+        & "$env:GRAALVM_HOME\bin\native-image.cmd" -o dist/native/NFMR `
+          -H:+ReportExceptionStackTraces `
+          --enable-url-protocols=http,https `
+          -cp "target\classes;target\libs\*" `
+          RunApp
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+
+    - name: Stage release bundle
+      id: stage
+      working-directory: game
+      shell: bash
+      run: |
+        case "$RUNNER_OS" in
+          Linux)   PLATFORM=linux ;;
+          Windows) PLATFORM=windows ;;
+          macOS)   PLATFORM=macos ;;
+          *)       echo "unsupported runner: $RUNNER_OS"; exit 1 ;;
+        esac
+        case "$(uname -m)" in
+          x86_64|AMD64) ARCH=x64 ;;
+          arm64|aarch64) ARCH=arm64 ;;
+          *) ARCH="$(uname -m)" ;;
+        esac
+        if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+          VERSION="${GITHUB_REF_NAME#v}"
+        else
+          VERSION="dev-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        fi
+        STAGE="dist/NFMR-${VERSION}-${PLATFORM}-${ARCH}"
+        mkdir -p "$STAGE"
+        # Executable plus the JDK sidecar libraries Native Image emits next to
+        # it (libawt/libfontmanager/...). AWT loads these from the exe's own
+        # directory at runtime, so they must ship beside the executable.
+        cp -a dist/native/. "$STAGE/"
+        # Stock assets ship encrypted in data/assets.rwp (see AssetPack /
+        # tools/PackAssets in the game repo) — never as loose plaintext.
+        # cookies.radq is writable save data: deliberately NOT shipped (the
+        # game creates it on first save). Only the empty mod/download dirs
+        # ship loose.
+        mkdir -p "$STAGE/data/mycars" "$STAGE/data/mystages" "$STAGE/data/mytrackparts" \
+                 "$STAGE/data/mysoundtracks" "$STAGE/data/myprefabs" \
+                 "$STAGE/data/music/custom" "$STAGE/data/stages/bots"
+        mkdir -p "$STAGE/lib"
+        cp -a lib/dlls "$STAGE/lib/dlls"
+        # AWT's FontManager needs $java.home/lib/fonts to exist (RunApp points
+        # java.home at the exe dir in native images, since SubstrateVM leaves
+        # it unset); Windows additionally needs the JDK fontconfig files.
+        # Copy whatever this platform's GraalVM ships, to both lib/ and
+        # lib/fonts/ (FontConfiguration searches both).
+        mkdir -p "$STAGE/lib/fonts"
+        GH="$GRAALVM_HOME"
+        command -v cygpath >/dev/null 2>&1 && GH=$(cygpath -u "$GRAALVM_HOME")
+        for f in lib/fontconfig.bfc lib/fontconfig.properties.src lib/fonts/fontconfig.bfc lib/fonts/fontconfig.properties.src conf/fonts/fontconfig.properties; do
+          if [ -f "$GH/$f" ]; then
+            cp "$GH/$f" "$STAGE/lib/fonts/$(basename "$f")"
+            cp "$GH/$f" "$STAGE/lib/$(basename "$f")"
+          fi
+        done
+        PCP=":"; [ "$RUNNER_OS" = "Windows" ] && PCP=";"
+        "$GH/bin/javac" -cp target/classes -d dist/packtool tools/PackAssets.java
+        "$GH/bin/java" -cp "target/classes${PCP}dist/packtool" PackAssets data "$STAGE/data/assets.rwp"
+        {
+          echo "Need For Madness Rewired ${VERSION} (${PLATFORM}-${ARCH}, GraalVM Native Image)"
+          echo ""
+          echo "Run from this folder so data/ and lib/ resolve:"
+          if [ "$PLATFORM" = "windows" ]; then echo "  NFMR.exe"; else echo "  ./NFMR"; fi
+          echo ""
+          echo "Linux: needs an X11/Wayland session (DISPLAY). macOS: unsigned, Gatekeeper may require right-click > Open."
+        } > "$STAGE/README.txt"
+        # The game's own version, read by its update check (UpdateCheck).
+        echo "$VERSION" > "$STAGE/version.txt"
+        echo "asset-name=NFMR-${VERSION}-${PLATFORM}-${ARCH}.zip" >> "$GITHUB_OUTPUT"
+        echo "asset-path=$STAGE" >> "$GITHUB_OUTPUT"
+        echo "stage-dir=$STAGE" >> "$GITHUB_OUTPUT"
+
+    # Runs the staged bundle exactly as shipped (packed assets.rwp, no loose
+    # stock data) from its own directory, so this also verifies the pack.
+    - name: Smoke test staged bundle (headless boot)
+      if: runner.os == 'Linux'
+      working-directory: game
+      shell: bash
+      run: |
+        set +e
+        (cd "${{ steps.stage.outputs.stage-dir }}" && timeout --signal=TERM 20 xvfb-run -a ./NFMR) > smoke.log 2>&1
+        code=$?
+        set -e
+        cat smoke.log
+        grep -q "UNFM2 Console" smoke.log
+        grep -q "Done loading fonts" smoke.log
+        ! grep -qE "Fatal error|NoClassDefFoundError|UnsatisfiedLinkError" smoke.log
+        [ "$code" = "124" ]
+
+    - name: Zip bundle (Linux/macOS)
+      if: runner.os != 'Windows'
+      working-directory: game
+      shell: bash
+      run: |
+        cd dist
+        zip -rq "${{ steps.stage.outputs.asset-name }}" "$(basename "${{ steps.stage.outputs.stage-dir }}")"
+
+    - name: Zip bundle (Windows)
+      if: runner.os == 'Windows'
+      working-directory: game
+      shell: pwsh
+      run: |
+        Compress-Archive -Path "${{ steps.stage.outputs.stage-dir }}" `
+          -DestinationPath "dist/${{ steps.stage.outputs.asset-name }}" -Force
