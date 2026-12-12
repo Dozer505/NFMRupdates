@@ -38,8 +38,10 @@ git clone --quiet --depth 1 --branch "$NB_VERSION" \
 # <JavaVM/...> as a framework include, so an -I shim is never consulted.
 # Rewrite the one occurrence to the JDK's jni.h (found via the
 # -I "$JAVA_HOME/include" below) in the cloned sources instead.
-sed -i '' 's|#include <JavaVM/jni.h>|#include "jni.h"|' nb/src-c-mac/Includes.h
-grep -q '#include "jni.h"' nb/src-c-mac/Includes.h || { echo "::error::jni.h include patch failed"; exit 1; }
+# LC_ALL=C: the file is Latin-1 (Jouvie's copyright header) — BSD sed's RE
+# engine rejects it as an "illegal byte sequence" under a UTF-8 locale.
+LC_ALL=C sed -i '' 's|#include <JavaVM/jni.h>|#include "jni.h"|' nb/src-c-mac/Includes.h
+LC_ALL=C grep -q '#include "jni.h"' nb/src-c-mac/Includes.h || { echo "::error::jni.h include patch failed"; exit 1; }
 # Plugin headers (bassenc.h, bass_fx.h, ...) come from nb/src-c-win: upstream
 # vendors all eleven there at this tag, including for plugins whose macOS
 # downloads un4seen no longer publishes (fx/aac/ac3/alac/mpc/spx). The .cpp
