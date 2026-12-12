@@ -35,6 +35,11 @@ git clone --quiet --depth 1 --branch "$NB_VERSION" \
 
 # The 2010-era sources include <JavaVM/jni.h> (the old framework header).
 # Prefer the real framework when present; otherwise shim it to the JDK's jni.h.
+# Plugin headers (bassenc.h, bass_fx.h, ...) come from nb/src-c-win: upstream
+# vendors all eleven there at this tag, including for plugins whose macOS
+# downloads un4seen no longer publishes (fx/aac/ac3/alac/mpc/spx). The .cpp
+# files only declare against them; plugin functions bind lazily at runtime
+# (and the game never calls the FX/AAC/etc. APIs).
 # NOTE: plain strings, not arrays — macOS /bin/bash is 3.2, where expanding
 # an empty array under `set -u` is a fatal "unbound variable" error.
 EXTRA_INCLUDES=""
@@ -50,8 +55,8 @@ fi
 # shellcheck disable=SC2086 # word splitting of the flag strings above is intended
 clang++ -arch x86_64 -arch arm64 -dynamiclib -O2 -std=gnu++14 \
   -I bass/c \
+  -I nb/src-c-win \
   -I "$JAVA_HOME/include" -I "$JAVA_HOME/include/darwin" \
-  $EXTRA_INCLUDES \
   -I nb/src-c-mac \
   nb/src-c-mac/*.cpp \
   -L bass -lbass \
