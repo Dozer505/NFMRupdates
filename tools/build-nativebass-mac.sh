@@ -33,23 +33,19 @@ unzip -o -q bass24-osx.zip -d bass
 git clone --quiet --depth 1 --branch "$NB_VERSION" \
   https://github.com/jerome-jouvie/NativeBass.git nb
 
-# The 2010-era sources include <JavaVM/jni.h>. Modern macOS may still ship a
-# JavaVM.framework directory, but it no longer contains jni.h (that lives in
-# the JDK's include/) — so always shim <JavaVM/jni.h> to the JDK header and
-# never link the framework. JNI symbols resolve from the host JVM at load.
+# The 2010-era sources include <JavaVM/jni.h>. Modern macOS still ships a
+# JavaVM.framework directory, but without jni.h in it — and clang treats
+# <JavaVM/...> as a framework include, so an -I shim is never consulted.
+# Rewrite the one occurrence to the JDK's jni.h (found via the
+# -I "$JAVA_HOME/include" below) in the cloned sources instead.
+sed -i '' 's|#include <JavaVM/jni.h>|#include "jni.h"|' nb/src-c-mac/Includes.h
+grep -q '#include "jni.h"' nb/src-c-mac/Includes.h || { echo "::error::jni.h include patch failed"; exit 1; }
 # Plugin headers (bassenc.h, bass_fx.h, ...) come from nb/src-c-win: upstream
 # vendors all eleven there at this tag, including for plugins whose macOS
 # downloads un4seen no longer publishes (fx/aac/ac3/alac/mpc/spx). The .cpp
 # files only declare against them; plugin functions bind lazily at runtime
 # (and the game never calls the FX/AAC/etc. APIs).
-# NOTE: plain strings, not arrays — macOS /bin/bash is 3.2, where expanding
-# an empty array under `set -u` is a fatal "unbound variable" error.
-mkdir -p shim/JavaVM
-ln -s "$JAVA_HOME/include/jni.h" shim/JavaVM/jni.h
-EXTRA_INCLUDES="-I shim"
-FRAMEWORK_FLAGS=""
 
-# shellcheck disable=SC2086 # word splitting of the flag strings above is intended
 clang++ -arch x86_64 -arch arm64 -dynamiclib -O2 -std=gnu++14 \
   -I bass/c \
   -I nb/src-c-win \
@@ -57,7 +53,6 @@ clang++ -arch x86_64 -arch arm64 -dynamiclib -O2 -std=gnu++14 \
   -I nb/src-c-mac \
   nb/src-c-mac/*.cpp \
   -L bass -lbass \
-  $FRAMEWORK_FLAGS \
   -Wl,-install_name,@loader_path/libNativeBass.jnilib \
   -o libNativeBass.jnilib
 
