@@ -47,10 +47,14 @@ LC_ALL=C grep -q '#include "jni.h"' nb/src-c-mac/Includes.h || { echo "::error::
 # downloads un4seen no longer publishes (fx/aac/ac3/alac/mpc/spx). The .cpp
 # files only declare against them; plugin functions bind lazily at runtime
 # (and the game never calls the FX/AAC/etc. APIs).
-
+# nb/src-c-win ALSO comes first for bass.h itself: the vendored header is
+# era-matched to these sources (EAX presets, BASS_INFO/BASS_SAMPLE fields
+# that current bass.h dropped), while the link still uses the current
+# universal libbass.dylib — its core streaming ABI is stable across 2.4.x,
+# and the stale INFO/SAMPLE converters are never called by the game.
 clang++ -arch x86_64 -arch arm64 -dynamiclib -O2 -std=gnu++14 \
-  -I bass/c \
   -I nb/src-c-win \
+  -I bass/c \
   -I "$JAVA_HOME/include" -I "$JAVA_HOME/include/darwin" \
   -I nb/src-c-mac \
   nb/src-c-mac/*.cpp \
