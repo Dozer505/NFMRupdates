@@ -52,6 +52,11 @@ LC_ALL=C grep -q '#include "jni.h"' nb/src-c-mac/Includes.h || { echo "::error::
 # that current bass.h dropped), while the link still uses the current
 # universal libbass.dylib — its core streaming ABI is stable across 2.4.x,
 # and the stale INFO/SAMPLE converters are never called by the game.
+# -undefined dynamic_lookup: the wrapper references add-on symbols
+# (BASS_AAC_*, BASS_Encode_*, ...) that live in the plugin dylibs, which
+# BassInit loads AFTER this library — they must bind lazily at call time,
+# as they did in the original 2012 build. (Several plugins have no macOS
+# build at all anymore; those symbols are simply never called.)
 clang++ -arch x86_64 -arch arm64 -dynamiclib -O2 -std=gnu++14 \
   -I nb/src-c-win \
   -I bass/c \
@@ -59,6 +64,7 @@ clang++ -arch x86_64 -arch arm64 -dynamiclib -O2 -std=gnu++14 \
   -I nb/src-c-mac \
   nb/src-c-mac/*.cpp \
   -L bass -lbass \
+  -Wl,-undefined,dynamic_lookup \
   -Wl,-install_name,@loader_path/libNativeBass.jnilib \
   -o libNativeBass.jnilib
 
