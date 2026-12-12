@@ -57,11 +57,14 @@ LC_ALL=C grep -q '#include "jni.h"' nb/src-c-mac/Includes.h || { echo "::error::
 # BassInit loads AFTER this library — they must bind lazily at call time,
 # as they did in the original 2012 build. (Several plugins have no macOS
 # build at all anymore; those symbols are simply never called.)
-# -dylib_file pins libbass's recorded install name to @loader_path/... —
-# the original 2012 library references it that way, and it resolves next
-# to the .jnilib with no LC_RPATH needed. (Plain -lbass records libbass's
-# own @rpath id, which dyld cannot resolve from a library with no rpath:
-# "library not loaded: @rpath/libbass.dylib" at dlopen time.)
+# libbass is linked via a copy whose install id is rewritten to
+# @loader_path/libbass.dylib (the original 2012 library references it
+# exactly that way, resolving next to the .jnilib with no LC_RPATH needed).
+# Plain -lbass would record libbass's own @rpath id, which dyld cannot
+# resolve from a library carrying no rpath of its own.
+mkdir -p link
+cp bass/libbass.dylib link/libbass.dylib
+install_name_tool -id @loader_path/libbass.dylib link/libbass.dylib
 # Per-arch deployment targets, then lipo: a single clang invocation stamps
 # BOTH slices with the build machine's macOS version as the minimum (26.0
 # on current runners), and dyld then refuses the library on every older
@@ -73,8 +76,7 @@ build_arch() {
     -I "$JAVA_HOME/include" -I "$JAVA_HOME/include/darwin" \
     -I nb/src-c-mac \
     nb/src-c-mac/*.cpp \
-    -L bass -lbass \
-    -Wl,-dylib_file,@loader_path/libbass.dylib,bass/libbass.dylib \
+    -L link -lbass \
     -Wl,-undefined,dynamic_lookup \
     -Wl,-install_name,@loader_path/libNativeBass.jnilib \
     -o "$3"
