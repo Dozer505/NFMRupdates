@@ -57,20 +57,37 @@ LC_ALL=C grep -q '#include "jni.h"' nb/src-c-mac/Includes.h || { echo "::error::
 # BassInit loads AFTER this library — they must bind lazily at call time,
 # as they did in the original 2012 build. (Several plugins have no macOS
 # build at all anymore; those symbols are simply never called.)
-clang++ -arch x86_64 -arch arm64 -dynamiclib -O2 -std=gnu++14 \
-  -I nb/src-c-win \
-  -I bass/c \
-  -I "$JAVA_HOME/include" -I "$JAVA_HOME/include/darwin" \
-  -I nb/src-c-mac \
-  nb/src-c-mac/*.cpp \
-  -L bass -lbass \
-  -Wl,-undefined,dynamic_lookup \
-  -Wl,-install_name,@loader_path/libNativeBass.jnilib \
-  -o libNativeBass.jnilib
+# -dylib_file pins libbass's recorded install name to @loader_path/... —
+# the original 2012 library references it that way, and it resolves next
+# to the .jnilib with no LC_RPATH needed. (Plain -lbass records libbass's
+# own @rpath id, which dyld cannot resolve from a library with no rpath:
+# "library not loaded: @rpath/libbass.dylib" at dlopen time.)
+# Per-arch deployment targets, then lipo: a single clang invocation stamps
+# BOTH slices with the build machine's macOS version as the minimum (26.0
+# on current runners), and dyld then refuses the library on every older
+# macOS. Match upstream libbass instead: x86_64 from 10.6, arm64 from 11.0.
+build_arch() {
+  clang++ -arch "$1" -mmacosx-version-min="$2" -dynamiclib -O2 -std=gnu++14 \
+    -I nb/src-c-win \
+    -I bass/c \
+    -I "$JAVA_HOME/include" -I "$JAVA_HOME/include/darwin" \
+    -I nb/src-c-mac \
+    nb/src-c-mac/*.cpp \
+    -L bass -lbass \
+    -Wl,-dylib_file,@loader_path/libbass.dylib,bass/libbass.dylib \
+    -Wl,-undefined,dynamic_lookup \
+    -Wl,-install_name,@loader_path/libNativeBass.jnilib \
+    -o "$3"
+}
+build_arch x86_64 10.6 libNativeBass-x86_64.jnilib
+build_arch arm64 11.0 libNativeBass-arm64.jnilib
+lipo -create libNativeBass-x86_64.jnilib libNativeBass-arm64.jnilib -output libNativeBass.jnilib
 
 echo "Built slices: $(lipo -info libNativeBass.jnilib)"
 lipo -info libNativeBass.jnilib | grep -q arm64 || { echo "::error::arm64 slice missing"; exit 1; }
 lipo -info libNativeBass.jnilib | grep -q x86_64 || { echo "::error::x86_64 slice missing"; exit 1; }
+echo "Linked libraries (must show @loader_path/libbass.dylib):"
+otool -L libNativeBass.jnilib | grep libbass
 
 cp libNativeBass.jnilib "$OUT"
 [ -f "$OUT" ] || { echo "::error::output file missing: $OUT"; exit 1; }

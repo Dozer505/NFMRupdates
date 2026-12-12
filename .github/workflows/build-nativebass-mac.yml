@@ -31,6 +31,38 @@ jobs:
         run: |
           file "$RUNNER_TEMP/libNativeBass.jnilib"
           lipo -info "$RUNNER_TEMP/libNativeBass.jnilib"
+      # Loads the freshly built .jnilib under a real JVM (arm64) exactly the
+      # way the game does (BassInit.loadLibraries via the upstream mac jar),
+      # so a dyld/attach failure is caught here, not on someone's Mac.
+      - name: Verify libraries load on the JVM
+        shell: bash
+        run: |
+          T="$RUNNER_TEMP/nbtest"
+          mkdir -p "$T"
+          curl -fsSL -o "$T/bass24-osx.zip" https://www.un4seen.com/files/bass24-osx.zip
+          (cd "$T" && unzip -o -q bass24-osx.zip libbass.dylib)
+          cp "$RUNNER_TEMP/libNativeBass.jnilib" "$T/"
+          curl -fsSL -o "$T/NativeBass-mac.jar" https://raw.githubusercontent.com/jerome-jouvie/NativeBass/1.1.1/distrib/1.1.1/NativeBass-mac.jar
+          cat > "$T/NbProbe.java" <<'EOF'
+          import jouvieje.bass.BassInit;
+          public class NbProbe {
+              public static void main(String[] a) {
+                  BassInit.DEBUG = true;
+                  try {
+                      BassInit.loadLibraries();
+                      System.out.println("LOADLIBRARIES OK loaded=" + BassInit.isLibrariesLoaded()
+                              + " jarVer=" + BassInit.NATIVEBASS_JAR_VERSION()
+                              + " libVer=" + BassInit.NATIVEBASS_LIBRARY_VERSION());
+                  } catch (Throwable t) {
+                      System.out.println("LOADLIBRARIES FAIL:");
+                      t.printStackTrace();
+                      System.exit(1);
+                  }
+              }
+          }
+          EOF
+          javac -cp "$T/NativeBass-mac.jar" -d "$T" "$T/NbProbe.java"
+          java -Dorg.lwjgl.librarypath="$T" -Djava.library.path="$T" -cp "$T/NativeBass-mac.jar:$T" NbProbe
       - uses: actions/upload-artifact@v4
         with:
           name: libNativeBass-universal
