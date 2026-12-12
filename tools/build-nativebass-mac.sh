@@ -33,8 +33,10 @@ unzip -o -q bass24-osx.zip -d bass
 git clone --quiet --depth 1 --branch "$NB_VERSION" \
   https://github.com/jerome-jouvie/NativeBass.git nb
 
-# The 2010-era sources include <JavaVM/jni.h> (the old framework header).
-# Prefer the real framework when present; otherwise shim it to the JDK's jni.h.
+# The 2010-era sources include <JavaVM/jni.h>. Modern macOS may still ship a
+# JavaVM.framework directory, but it no longer contains jni.h (that lives in
+# the JDK's include/) — so always shim <JavaVM/jni.h> to the JDK header and
+# never link the framework. JNI symbols resolve from the host JVM at load.
 # Plugin headers (bassenc.h, bass_fx.h, ...) come from nb/src-c-win: upstream
 # vendors all eleven there at this tag, including for plugins whose macOS
 # downloads un4seen no longer publishes (fx/aac/ac3/alac/mpc/spx). The .cpp
@@ -42,15 +44,10 @@ git clone --quiet --depth 1 --branch "$NB_VERSION" \
 # (and the game never calls the FX/AAC/etc. APIs).
 # NOTE: plain strings, not arrays — macOS /bin/bash is 3.2, where expanding
 # an empty array under `set -u` is a fatal "unbound variable" error.
-EXTRA_INCLUDES=""
+mkdir -p shim/JavaVM
+ln -s "$JAVA_HOME/include/jni.h" shim/JavaVM/jni.h
+EXTRA_INCLUDES="-I shim"
 FRAMEWORK_FLAGS=""
-if [ -d /System/Library/Frameworks/JavaVM.framework/Headers ]; then
-  FRAMEWORK_FLAGS="-framework JavaVM"
-else
-  mkdir -p shim/JavaVM
-  ln -s "$JAVA_HOME/include/jni.h" shim/JavaVM/jni.h
-  EXTRA_INCLUDES="-I shim"
-fi
 
 # shellcheck disable=SC2086 # word splitting of the flag strings above is intended
 clang++ -arch x86_64 -arch arm64 -dynamiclib -O2 -std=gnu++14 \
