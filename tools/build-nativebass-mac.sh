@@ -35,24 +35,27 @@ git clone --quiet --depth 1 --branch "$NB_VERSION" \
 
 # The 2010-era sources include <JavaVM/jni.h> (the old framework header).
 # Prefer the real framework when present; otherwise shim it to the JDK's jni.h.
-EXTRA_INCLUDES=()
-FRAMEWORK_FLAGS=()
+# NOTE: plain strings, not arrays — macOS /bin/bash is 3.2, where expanding
+# an empty array under `set -u` is a fatal "unbound variable" error.
+EXTRA_INCLUDES=""
+FRAMEWORK_FLAGS=""
 if [ -d /System/Library/Frameworks/JavaVM.framework/Headers ]; then
-  FRAMEWORK_FLAGS=(-framework JavaVM)
+  FRAMEWORK_FLAGS="-framework JavaVM"
 else
   mkdir -p shim/JavaVM
   ln -s "$JAVA_HOME/include/jni.h" shim/JavaVM/jni.h
-  EXTRA_INCLUDES=(-I shim)
+  EXTRA_INCLUDES="-I shim"
 fi
 
+# shellcheck disable=SC2086 # word splitting of the flag strings above is intended
 clang++ -arch x86_64 -arch arm64 -dynamiclib -O2 -std=gnu++14 \
   -I bass/c \
   -I "$JAVA_HOME/include" -I "$JAVA_HOME/include/darwin" \
-  "${EXTRA_INCLUDES[@]}" \
+  $EXTRA_INCLUDES \
   -I nb/src-c-mac \
   nb/src-c-mac/*.cpp \
   -L bass -lbass \
-  "${FRAMEWORK_FLAGS[@]}" \
+  $FRAMEWORK_FLAGS \
   -Wl,-install_name,@loader_path/libNativeBass.jnilib \
   -o libNativeBass.jnilib
 
@@ -61,4 +64,5 @@ lipo -info libNativeBass.jnilib | grep -q arm64 || { echo "::error::arm64 slice 
 lipo -info libNativeBass.jnilib | grep -q x86_64 || { echo "::error::x86_64 slice missing"; exit 1; }
 
 cp libNativeBass.jnilib "$OUT"
+[ -f "$OUT" ] || { echo "::error::output file missing: $OUT"; exit 1; }
 echo "Wrote $OUT ($(stat -f %z "$OUT") bytes). Next: replace lib/dlls/mac/libNativeBass.jnilib in the game repo and commit."
