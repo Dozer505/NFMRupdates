@@ -19,6 +19,14 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      # The probe below uses the game's own nativebass jar (same BassInit the
+      # game runs) — upstream's distrib jar is Git-LFS-backed raw text here.
+      - uses: actions/checkout@v4
+        with:
+          repository: Dozer505/DozerNFMmod
+          token: ${{ secrets.NFM_SOURCE_TOKEN || secrets.NFMR_UPDATES_TOKEN }}
+          path: game
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -32,7 +40,7 @@ jobs:
           file "$RUNNER_TEMP/libNativeBass.jnilib"
           lipo -info "$RUNNER_TEMP/libNativeBass.jnilib"
       # Loads the freshly built .jnilib under a real JVM (arm64) exactly the
-      # way the game does (BassInit.loadLibraries via the upstream mac jar),
+      # way the game does (BassInit.loadLibraries via the game's own jar),
       # so a dyld/attach failure is caught here, not on someone's Mac.
       - name: Verify libraries load on the JVM
         shell: bash
@@ -42,7 +50,7 @@ jobs:
           curl -fsSL -o "$T/bass24-osx.zip" https://www.un4seen.com/files/bass24-osx.zip
           (cd "$T" && unzip -o -q bass24-osx.zip libbass.dylib)
           cp "$RUNNER_TEMP/libNativeBass.jnilib" "$T/"
-          curl -fsSL -o "$T/NativeBass-mac.jar" https://raw.githubusercontent.com/jerome-jouvie/NativeBass/1.1.1/distrib/1.1.1/NativeBass-mac.jar
+          cp game/lib/repo/local/nfm/nativebass/1.0/nativebass-1.0.jar "$T/NativeBass-mac.jar"
           cat > "$T/NbProbe.java" <<'EOF'
           import jouvieje.bass.BassInit;
           public class NbProbe {
